@@ -28,6 +28,7 @@
 __all__ = ("SubFormLayout",
            "SubFormLayoutVertical",
            "InlineComponent",
+           "InlineValueSet",
            "InlineLink",
            )
 
@@ -1827,6 +1828,303 @@ class InlineComponent(SubForm):
         return None
 
 # =============================================================================
+class InlineValueSet(InlineComponent):
+
+    prefix = "ivs"
+
+    # -------------------------------------------------------------------------
+    def extract(self, resource, record_id):
+        """
+            Initialize this form element for a particular record. This
+            method will be called by the form renderer to populate the
+            form for an existing record. To be implemented in subclass.
+
+            Args:
+                resource: the resource the record belongs to
+                record_id: the record ID
+
+            Returns:
+                (str) - the JSON value for the input field that corresponds
+                        to the specified record, JSON-format:
+
+                        {"resource": <master table name>,
+                         "component": <component table name>,
+                         "fields": [[<fieldname>, <label>], ...],
+                         "data": {<type>:                   // the value type ID
+                                    {"_meta": {
+                                        "id": <record-id>,  // the component record ID
+                                        "changed": <bool>,  // whether the record has changed
+                                        "deleted": <bool>,  // whether the record was deleted
+                                        "readonly": <bool>, // whether the record is read-only
+                                        },
+                                     "<fieldname>": {
+                                        "value": <value>,   // the raw value for the field
+                                        "text": <text>,     // the text representation of that value
+                                        },
+                                     ...
+                                     },
+                                  }
+                         }
+        """
+
+        self.resource = resource
+
+        component_name = self.selector
+        try:
+            component = resource.components[component_name]
+        except KeyError as e:
+            raise AttributeError("Undefined component") from e
+
+        options = self.options
+        table = component.table
+        tablename = component.tablename
+
+        typeref = options.get("typeref")
+        if not typeref or typeref not in table:
+            raise SyntaxError("Missing or invalid type reference")
+
+        pkey = table._id.name
+
+        # Fields in the subform (beyond primary key and type reference)
+        fields_opt = options.get("fields", None)
+        labels = {}
+        if fields_opt:
+            fields = []
+            for f in fields_opt:
+                if isinstance(f, tuple):
+                    label, f = f
+                    labels[f] = label
+                if f in table.fields:
+                    fields.append(f)
+        else:
+            fields = [f.name for f in table if f.readable or f.writable]
+
+        items = {}
+
+        if record_id:
+            # Fields to extract (must include primary key and type reference)
+            all_fields = fields
+            if pkey not in all_fields:
+                all_fields.append(pkey)
+            if typeref not in all_fields:
+                all_fields.append(typeref)
+
+            # Extract the data
+            data = component.select(all_fields,
+                                    start = 0,
+                                    limit = None,
+                                    represent = True,
+                                    raw_data = True,
+                                    show_links = False,
+                                    )
+            records = data["rows"]
+            rfields = data["rfields"]
+
+            # Compile the data items
+            has_permission = current.auth.s3_has_permission
+            for record in records:
+                row = record["_row"]
+                row_id = row[str(table._id)]
+
+                value_type = row[str(table[typeref])]
+
+                # Item meta-data
+                meta = {"id": row_id,
+                        "changed": False,
+                        "deleted": False,
+                        "error": None,
+                        "readonly": not has_permission("update", tablename, row_id),
+                        }
+
+                item = {"_meta": meta}
+
+                # Item payload data
+                for rfield in rfields:
+                    fname = rfield.fname
+                    if fname in (pkey, typeref):
+                        continue
+                    colname = rfield.colname
+                    field = rfield.field
+
+                    # Value for the editable representation
+                    widget = field.widget
+                    if isinstance(widget, LocationSelector):
+                        # Use the widget extraction/serialization method
+                        value = widget.serialize(widget.extract(row[colname]))
+                    elif hasattr(field, "formatter"):
+                        value = field.formatter(row[colname])
+                    else:
+                        # Virtual Field
+                        value = row[colname]
+
+                    # Text for the readonly representation
+                    text = s3_str(record[colname])
+
+                    item[fname] = {"value": value, "text": text}
+
+                items[value_type] = item
+
+        else:
+            rfields = component.resolve_selectors(fields)[0]
+
+        # Set label overrides
+        for f in rfields:
+            s = f.selector
+            if s.startswith("~."):
+                s = s[2:]
+            label = labels.get(s, None)
+            if label is not None:
+                f.label = label
+
+        # Compile (field, label) headers for subform
+        headers = [(rfield.fname, s3_str(rfield.label))
+                   for rfield in rfields if rfield.fname not in (pkey, typeref)
+                   ]
+
+        data = {"resource": resource.tablename,
+                "component": component_name,
+                "fields": headers,
+                "data": items
+                }
+
+        return json.dumps(data, separators=JSONSEPARATORS)
+
+    # -------------------------------------------------------------------------
+    def __call__(self, field, value, **attributes):
+        """
+            Widget renderer for the input field. To be implemented in
+            subclass (if required) and to be set as widget=self for the
+            field returned by the resolve()-method of this form element.
+
+            Args:
+                field: the input field
+                value: the value to populate the widget
+                attributes: attributes for the widget
+
+            Returns:
+                the widget for this form element as HTML helper
+        """
+
+        T = current.T
+
+        # TODO allow explicit read-only option
+        #if self.options.readonly is True:
+        #    # Render read-only
+        #    return self.represent(value)
+
+        if value is None:
+            value = field.default
+        if not isinstance(value, str):
+            value = json.dumps(value, separators=JSONSEPARATORS)
+
+        # Input element attributes
+        default = {"_type": "hidden",
+                   "_value": value,
+                   "requires": lambda v: (v, None),
+                   }
+        attr = StringWidget._attributes(field, default, **attributes)
+        attr["_class"] = "%s hide" % attr["_class"]
+
+        # Input element DOM ID
+        input_id = "%s_%s" % (self.resource.tablename, field.name)
+        attr["_id"] = input_id
+
+        current.response.s3.stylesheets.append('S3/dsform.css')
+
+        s3 = current.response.s3
+        scripts = s3.scripts
+
+        appname = current.request.application
+
+        # Inject static script
+        if s3.debug:
+            script = "/%s/static/scripts/S3/s3.ui.dsform.js" % appname
+        else:
+            script = "/%s/static/scripts/S3/s3.ui.dsform.min.js" % appname
+        if script not in scripts:
+            scripts.append(script)
+
+        # Script to instantiate the widget
+        script = """$("#%(widget_id)s").dsForm(%(options)s)""" % \
+                    {"widget_id": self._formname(separator="-"),
+                     "options": json.dumps({'test': 'one, two'}),
+                     }
+        s3.jquery_ready.append(script)
+
+        value_set = self.resource.get_config("value_set")
+        parameter_json = value_set()
+
+        # Build the inline form
+        subform = DIV(INPUT(**attr),
+                      DIV(_id="dsform-body"),
+                      INPUT(
+                            _type="hidden",
+                            _value=json.dumps(parameter_json),
+                            _class="inline-valueset-parameters"
+                            ),
+                      _id = self._formname(separator="-"),
+                      _field = input_id,
+                      _class = "inline-valueset",
+                      )
+
+        # Script options
+        # settings = current.deployment_settings
+        # js_opts = {"implicitCancelEdit": settings.get_ui_inline_cancel_edit(),
+        #            "confirmCancelEdit": s3_str(T("Discard changes?")),
+        #            }
+        # script = '''S3.inlineComponentsOpts=%s''' % json.dumps(js_opts)
+        # js_global = current.response.s3.js_global
+        # if script not in js_global:
+        #     js_global.append(script)
+
+        return subform
+
+    # -------------------------------------------------------------------------
+    def represent(self, value):
+        """
+            Read-only representation of this form element. This will be
+            used instead of the __call__() method when the form element
+            is to be rendered read-only.
+
+            Args:
+                value: the value as returned from extract()
+
+            Returns:
+                the read-only representation of this element as
+                string or HTML helper
+        """
+
+        return ""
+
+    # -------------------------------------------------------------------------
+    def accept(self, form, master_id=None, format=None):
+        """
+            Post-process this form element and perform the related
+            transactions. This method will be called after the main
+            form has been accepted, where the master record ID will
+            be provided.
+
+            Args:
+                form: the form
+                master_id: the master record ID (id of the parent entry to parse into every parameter)
+                format: the data format extension (HTML)
+
+            Returns:
+                True on success, False on error
+        """
+
+        # Extract the JSON from the form data
+        value = form.vars[self._formname(separator="_")]
+
+        # Parse the JSON
+        value, error = self.parse(value)
+
+        # TODO Process the data from the form
+        pass
+
+        return True
+
+# =============================================================================
 class InlineLink(InlineComponent):
     """
         Subform to edit link table entries for the master record
@@ -2069,7 +2367,7 @@ class InlineLink(InlineComponent):
 
         # Render the widget
         attr = dict(attributes)
-        attr["_id"] = field.name
+        attr["_id"] = "%s_%s" % (self.resource.tablename, field.name)
         if not link.table[options.field].writable:
             _class = attr.get("_class", None)
             if _class:
